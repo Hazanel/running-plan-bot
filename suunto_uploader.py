@@ -4,6 +4,7 @@ import re
 import sys
 import json
 import base64
+import time
 from datetime import date
 
 import requests
@@ -20,9 +21,9 @@ RUNNER_NAME = os.environ.get("RUNNER_NAME", "runner")
 DEFAULT_IMAGE = "running_plan.jpg"
 # PLAN_YEAR overrides; otherwise use the current calendar year.
 YEAR = int(os.environ.get("PLAN_YEAR") or date.today().year)
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
-
-ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
+# Primary model, then capacity fallbacks when Google returns 429/503.
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
 INTERVALS_URL = f"https://intervals.icu/api/v1/athlete/{INTERVALS_ATHLETE_ID}/events"
 # ==============================================================================
 
@@ -100,17 +101,38 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
         "generationConfig": {"responseMimeType": "application/json"},
     }
 
-    print(f"Sending image to {MODEL_NAME}...")
+    models = [MODEL_NAME] + [m for m in _FALLBACK_MODELS if m != MODEL_NAME]
     last_err = None
-    for attempt in range(1, 4):
-        try:
-            res = requests.post(ENDPOINT, headers=headers, json=payload, timeout=(10, 180))
-            res.raise_for_status()
-            resp_json = res.json()
+    resp_json = None
+    for model in models:
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        print(f"Sending image to {model}...")
+        for attempt in range(1, 4):
+            try:
+                res = requests.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
+                if res.status_code in (429, 503):
+                    last_err = requests.exceptions.HTTPError(
+                        f"{res.status_code} {res.reason} for {model}: {res.text[:300]}",
+                        response=res,
+                    )
+                    wait = 2 ** attempt
+                    print(f"Attempt {attempt}/3 on {model}: {last_err}; wait {wait}s...")
+                    time.sleep(wait)
+                    continue
+                res.raise_for_status()
+                resp_json = res.json()
+                break
+            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
+                last_err = e
+                wait = 2 ** attempt
+                print(f"Attempt {attempt}/3 on {model} timed out ({e}); wait {wait}s...")
+                time.sleep(wait)
+        if resp_json is not None:
             break
-        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
-            last_err = e
-            print(f"Attempt {attempt}/3 timed out or failed ({e}); retrying...")
+        print(f"{model} unavailable, trying next model...")
     else:
         raise last_err
 
