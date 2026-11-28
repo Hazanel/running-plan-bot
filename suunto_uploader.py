@@ -21,11 +21,25 @@ RUNNER_NAME = os.environ.get("RUNNER_NAME", "runner")
 DEFAULT_IMAGE = "running_plan.jpg"
 # PLAN_YEAR overrides; otherwise use the current calendar year.
 YEAR = int(os.environ.get("PLAN_YEAR") or date.today().year)
-# Primary model, then capacity fallbacks when Google returns 429/503.
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
+# Prefer a working Flash model. Env GEMINI_MODEL is tried first if set, then
+# these (stale dashboard values like gemini-3.6-flash must not block the rest).
+_MODEL_CANDIDATES = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.6-flash",
+)
+MODEL_NAME = os.environ.get("GEMINI_MODEL", _MODEL_CANDIDATES[0]).strip()
 INTERVALS_URL = f"https://intervals.icu/api/v1/athlete/{INTERVALS_ATHLETE_ID}/events"
 # ==============================================================================
+
+
+def _gemini_models() -> list[str]:
+    ordered: list[str] = []
+    for m in (MODEL_NAME,) + _MODEL_CANDIDATES:
+        if m and m not in ordered:
+            ordered.append(m)
+    return ordered
 
 
 def _require_secrets() -> None:
@@ -101,7 +115,7 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
         "generationConfig": {"responseMimeType": "application/json"},
     }
 
-    models = [MODEL_NAME] + [m for m in _FALLBACK_MODELS if m != MODEL_NAME]
+    models = _gemini_models()
     last_err = None
     resp_json = None
     for model in models:
@@ -110,7 +124,8 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
             f"{model}:generateContent"
         )
         print(f"Sending image to {model}...")
-        for attempt in range(1, 4):
+        # Two quick tries, then next model — don't burn the whole request on one 503.
+        for attempt in range(1, 3):
             try:
                 res = requests.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
                 if res.status_code in (429, 503):
@@ -118,8 +133,8 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
                         f"{res.status_code} {res.reason} for {model}: {res.text[:300]}",
                         response=res,
                     )
-                    wait = 2 ** attempt
-                    print(f"Attempt {attempt}/3 on {model}: {last_err}; wait {wait}s...")
+                    wait = attempt * 2
+                    print(f"Attempt {attempt}/2 on {model}: {last_err}; wait {wait}s...")
                     time.sleep(wait)
                     continue
                 res.raise_for_status()
@@ -127,14 +142,15 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
                 break
             except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
                 last_err = e
-                wait = 2 ** attempt
-                print(f"Attempt {attempt}/3 on {model} timed out ({e}); wait {wait}s...")
+                wait = attempt * 2
+                print(f"Attempt {attempt}/2 on {model} timed out ({e}); wait {wait}s...")
                 time.sleep(wait)
         if resp_json is not None:
             break
         print(f"{model} unavailable, trying next model...")
-    else:
-        raise last_err
+    if resp_json is None:
+        tried = ", ".join(models)
+        raise RuntimeError(f"All Gemini models unavailable ({tried}). Last error: {last_err}")
 
     first_candidate = next(iter(resp_json.get("candidates", [])), {})
     parts = first_candidate.get("content", {}).get("parts", [])

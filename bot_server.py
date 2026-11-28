@@ -86,7 +86,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def health(_request: web.Request) -> web.Response:
-    return web.Response(text="ok")
+    # RENDER_GIT_COMMIT is set by Render so we can see which deploy is live.
+    commit = (os.environ.get("RENDER_GIT_COMMIT") or "local")[:7]
+    return web.Response(text=f"ok {commit}")
 
 
 async def telegram_webhook(request: web.Request) -> web.Response:
