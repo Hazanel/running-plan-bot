@@ -4,6 +4,9 @@ Telegram bot + HTTP health endpoint for Render.
 
 Local (no PUBLIC_URL): long-polling getUpdates.
 Render (RENDER_EXTERNAL_URL set): webhook — Telegram POSTs to /telegram.
+
+Message handling is done directly in the webhook path (not only via
+python-telegram-bot handlers) so a gallery photo always gets a reply.
 """
 
 from __future__ import annotations
@@ -55,17 +58,15 @@ def _image_file_id(msg) -> str | None:
     return None
 
 
-async def handle_plan_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = update.effective_message
-    if not msg:
-        return
+async def process_plan_message(msg, bot) -> None:
+    """Shared path for webhook and polling handlers."""
     file_id = _image_file_id(msg)
     if not file_id:
         await msg.reply_text("Send a plan photo (or image file), not text.")
         return
 
     await msg.reply_text("Got it — parsing the plan…")
-    tg_file = await context.bot.get_file(file_id)
+    tg_file = await bot.get_file(file_id)
 
     with tempfile.TemporaryDirectory() as tmp:
         img_path = Path(tmp) / "plan.jpg"
@@ -96,6 +97,13 @@ async def handle_plan_image(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
 
     await msg.reply_text("Done. Workouts should sync to Suunto shortly.")
+
+
+async def handle_plan_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    await process_plan_message(msg, context.bot)
 
 
 async def health(_request: web.Request) -> web.Response:
@@ -150,9 +158,17 @@ async def telegram_webhook(request: web.Request) -> web.Response:
 
     async def _run() -> None:
         try:
-            await app.process_update(update)
+            # Handle /start via PTB, everything else directly so gallery photos
+            # cannot get lost if handler dispatch fails.
+            text = (msg.text or "").strip() if msg else ""
+            if text.startswith("/start"):
+                await app.process_update(update)
+                return
+            if msg is None:
+                return
+            await process_plan_message(msg, app.bot)
         except Exception:
-            log.exception("process_update failed for update_id=%s", uid)
+            log.exception("process failed for update_id=%s", uid)
             if msg is not None:
                 try:
                     await msg.reply_text("Bot error while processing. Check Render logs.")
@@ -174,7 +190,7 @@ async def on_startup(web_app: web.Application) -> None:
         await bot_app.bot.set_webhook(
             url=webhook,
             drop_pending_updates=False,
-            allowed_updates=Update.ALL_TYPES,
+            allowed_updates=["message"],
         )
         info = await bot_app.bot.get_webhook_info()
         log.info(
@@ -201,7 +217,7 @@ def build_bot_app() -> Application:
     # updater=None: custom aiohttp webhook via process_update (PTB recommendation).
     bot_app = Application.builder().token(TOKEN).updater(None).build()
     bot_app.add_handler(CommandHandler("start", start))
-    # Photos, image documents (WhatsApp share), and a reply for anything else.
+    # Polling mode still uses handlers.
     bot_app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_plan_image))
     return bot_app
 
