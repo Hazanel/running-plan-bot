@@ -45,14 +45,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def _image_file_id(msg) -> str | None:
+    """Telegram photo, or an image sent as a document (common from WhatsApp share)."""
+    if msg.photo:
+        return msg.photo[-1].file_id
+    doc = msg.document
+    if doc and (doc.mime_type or "").startswith("image/"):
+        return doc.file_id
+    return None
+
+
+async def handle_plan_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
-    if not msg or not msg.photo:
+    if not msg:
+        return
+    file_id = _image_file_id(msg)
+    if not file_id:
+        await msg.reply_text("Send a plan photo (or image file), not text.")
         return
 
     await msg.reply_text("Got it — parsing the plan…")
-    photo = msg.photo[-1]
-    tg_file = await context.bot.get_file(photo.file_id)
+    tg_file = await context.bot.get_file(file_id)
 
     with tempfile.TemporaryDirectory() as tmp:
         img_path = Path(tmp) / "plan.jpg"
@@ -123,7 +136,9 @@ async def on_startup(web_app: web.Application) -> None:
     await bot_app.start()
     if PUBLIC_URL:
         webhook = f"{PUBLIC_URL}/telegram"
-        await bot_app.bot.set_webhook(url=webhook, drop_pending_updates=True)
+        # Keep pending updates — free-tier cold start often wakes on the user's
+        # photo, and drop_pending_updates=True makes that look like "nothing happened".
+        await bot_app.bot.set_webhook(url=webhook, drop_pending_updates=False)
         log.info("Webhook set to %s", webhook)
     else:
         log.info("No PUBLIC_URL/RENDER_EXTERNAL_URL — use local polling mode instead")
@@ -131,8 +146,8 @@ async def on_startup(web_app: web.Application) -> None:
 
 async def on_cleanup(web_app: web.Application) -> None:
     bot_app: Application = web_app["bot_app"]
-    if PUBLIC_URL:
-        await bot_app.bot.delete_webhook()
+    # Do not delete_webhook here — during redeploy Telegram should keep POSTing
+    # to the same URL so the new instance can pick up messages.
     await bot_app.stop()
     await bot_app.shutdown()
 
@@ -142,7 +157,8 @@ def build_bot_app() -> Application:
         raise SystemExit("TELEGRAM_BOT_TOKEN is required")
     bot_app = Application.builder().token(TOKEN).build()
     bot_app.add_handler(CommandHandler("start", start))
-    bot_app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    # Photos, image documents (WhatsApp share), and a reply for anything else.
+    bot_app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_plan_image))
     return bot_app
 
 
