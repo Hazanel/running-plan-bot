@@ -128,18 +128,20 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
         )
-        print(f"Sending image to {model}...")
-        # Two quick tries, then next model — don't burn the whole request on one 503.
+        print(f"Sending image to {model}...", flush=True)
+        # Two tries, then next model. Keep read timeout bounded so we fail over.
         for attempt in range(1, 3):
             try:
-                res = requests.post(endpoint, headers=headers, json=payload, timeout=(10, 180))
+                print(f"POST {model} attempt {attempt}/2 …", flush=True)
+                res = requests.post(endpoint, headers=headers, json=payload, timeout=(10, 60))
+                print(f"{model} HTTP {res.status_code} ({len(res.content)} bytes)", flush=True)
                 if res.status_code in (429, 503):
                     last_err = requests.exceptions.HTTPError(
                         f"{res.status_code} {res.reason} for {model}: {res.text[:300]}",
                         response=res,
                     )
                     wait = attempt * 2
-                    print(f"Attempt {attempt}/2 on {model}: {last_err}; wait {wait}s...")
+                    print(f"Attempt {attempt}/2 on {model}: {last_err}; wait {wait}s...", flush=True)
                     time.sleep(wait)
                     continue
                 res.raise_for_status()
@@ -148,19 +150,29 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
             except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
                 last_err = e
                 wait = attempt * 2
-                print(f"Attempt {attempt}/2 on {model} timed out ({e}); wait {wait}s...")
+                print(f"Attempt {attempt}/2 on {model} timed out ({e}); wait {wait}s...", flush=True)
                 time.sleep(wait)
         if resp_json is not None:
             break
-        print(f"{model} unavailable, trying next model...")
+        print(f"{model} unavailable, trying next model...", flush=True)
     if resp_json is None:
         tried = ", ".join(models)
         raise RuntimeError(f"All Gemini models unavailable ({tried}). Last error: {last_err}")
 
-    first_candidate = next(iter(resp_json.get("candidates", [])), {})
+    candidates = resp_json.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(
+            f"Gemini returned no candidates: {json.dumps(resp_json)[:500]}"
+        )
+    first_candidate = candidates[0]
     parts = first_candidate.get("content", {}).get("parts", [])
     first_part = next(iter(parts), {})
-    text = first_part.get("text", "{}").strip()
+    text = first_part.get("text", "").strip()
+    if not text:
+        raise RuntimeError(
+            f"Gemini empty text (finishReason="
+            f"{first_candidate.get('finishReason')}): {json.dumps(resp_json)[:500]}"
+        )
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)

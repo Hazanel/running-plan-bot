@@ -29,8 +29,10 @@ logging.basicConfig(
     force=True,
 )
 log = logging.getLogger("running-plan-bot")
-# Also surface parse/upload prints from suunto_uploader in the same stream.
 logging.getLogger("aiohttp.access").setLevel(logging.INFO)
+# httpx logs the full Telegram URL including the bot token — keep that out of Render logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
@@ -78,12 +80,20 @@ async def process_plan_message(msg, bot) -> None:
         img_path = Path(tmp) / "plan.jpg"
         await tg_file.download_to_drive(custom_path=str(img_path))
 
-        try:
-            workouts = await asyncio.to_thread(parse_handwritten_plan, str(img_path))
-        except Exception as e:
-            log.exception("parse failed")
-            await msg.reply_text(f"Parse failed: {e}")
-            return
+        parse_task = asyncio.create_task(
+            asyncio.to_thread(parse_handwritten_plan, str(img_path))
+        )
+        # Keep the chat alive while Gemini runs (can take >60s).
+        while True:
+            try:
+                workouts = await asyncio.wait_for(asyncio.shield(parse_task), timeout=30)
+                break
+            except asyncio.TimeoutError:
+                await msg.reply_text("Still parsing with Gemini…")
+            except Exception as e:
+                log.exception("parse failed")
+                await msg.reply_text(f"Parse failed: {e}")
+                return
 
         if not workouts:
             await msg.reply_text("No workouts found in the image.")
