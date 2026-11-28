@@ -88,7 +88,9 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
        Example: 5x 1.5km starting 3:55 with +5s each → 3:55, 3:50, 3:45, 3:40, 3:35 (five lines,
        not four). Recovery jogs between sets keep the written recovery pace (e.g. 0.5km 4:20).
     6. Ignore circled total mileage numbers on the side.
-    7. Every description line MUST start with `- ` then distance in `km` and pace/zone.
+    7. Name by content: a single easy/long distance (e.g. 12km @ 5:45) is "Easy Run" /
+       "Long Run", NEVER "Intervals". Reserve "Intervals" for repeated hard/recovery sets.
+    8. Every description line MUST start with `- ` then distance in `km` and pace/zone.
        - Pace: `- 3km 5:30/km pace`
        - Easy: `- 8km Z2`
 
