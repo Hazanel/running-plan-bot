@@ -83,7 +83,10 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
     2. Brackets and repeated blocks: Only the lines enclosed inside the bracket are repeated! Steps before/after the bracket happen ONLY ONCE.
     3. EXPAND ALL REPEATED SETS EXPLICITLY: NEVER write standalone loop headers like `- 2x`. Write out every set step-by-step.
     4. Strides (מתגברות): expand as alternating `0.1km` fast and `0.1km Z1` recovery lines.
-    5. Progressive side notes with arrows: write out each set with calculated paces.
+    5. Progressive side notes (critical): Hebrew like "כל סט הגברת קצב 5 שנ'" / "5 שנ'" means
+       EACH successive hard interval is 5 seconds/km FASTER. Expand ALL sets with exact paces.
+       Example: 5x 1.5km starting 3:55 with +5s each → 3:55, 3:50, 3:45, 3:40, 3:35 (five lines,
+       not four). Recovery jogs between sets keep the written recovery pace (e.g. 0.5km 4:20).
     6. Ignore circled total mileage numbers on the side.
     7. Every description line MUST start with `- ` then distance in `km` and pace/zone.
        - Pace: `- 3km 5:30/km pace`
