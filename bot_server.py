@@ -90,13 +90,15 @@ async def process_plan_message(msg, bot) -> None:
         await msg.reply_text("Uploading to Intervals.icu…")
 
         try:
-            await asyncio.to_thread(upload_to_intervals, workouts)
+            n = await asyncio.to_thread(upload_to_intervals, workouts)
         except Exception as e:
             log.exception("upload failed")
             await msg.reply_text(f"Upload failed: {e}")
             return
 
-    await msg.reply_text("Done. Workouts should sync to Suunto shortly.")
+    await msg.reply_text(
+        f"Done. Uploaded {n} workout(s). They should sync to Suunto shortly."
+    )
 
 
 async def handle_plan_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

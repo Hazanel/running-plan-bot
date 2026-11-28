@@ -214,10 +214,12 @@ def delete_existing_workouts(workouts: list[dict]):
                 print(f"[WARN] Failed to delete {event_id}: {del_res.status_code}")
 
 
-def upload_to_intervals(workouts: list[dict]):
+def upload_to_intervals(workouts: list[dict]) -> int:
     _require_secrets()
     delete_existing_workouts(workouts)
     auth = ("API_KEY", INTERVALS_API_KEY)
+    ok = 0
+    errors: list[str] = []
 
     for w in workouts:
         payload = {
@@ -229,9 +231,18 @@ def upload_to_intervals(workouts: list[dict]):
         }
         res = requests.post(INTERVALS_URL, json=payload, auth=auth, timeout=15)
         if res.status_code in (200, 201):
+            ok += 1
             print(f"[OK] Uploaded: {w['date']} | {w['name']}")
         else:
-            print(f"[ERROR] Failed {w['date']}: {res.status_code} - {res.text}")
+            err = f"{w['date']}: {res.status_code} {res.text[:200]}"
+            errors.append(err)
+            print(f"[ERROR] Failed {err}")
+
+    if errors:
+        raise RuntimeError(
+            f"Uploaded {ok}/{len(workouts)}. Failures: " + "; ".join(errors)
+        )
+    return ok
 
 
 if __name__ == "__main__":
