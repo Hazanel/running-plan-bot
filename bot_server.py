@@ -104,12 +104,27 @@ async def health(_request: web.Request) -> web.Response:
     return web.Response(text=f"ok {commit}")
 
 
+async def webhook_info(request: web.Request) -> web.Response:
+    """Safe Telegram webhook diagnostics (no secrets)."""
+    app: Application = request.app["bot_app"]
+    info = await app.bot.get_webhook_info()
+    return web.json_response({
+        "url": info.url,
+        "pending_update_count": info.pending_update_count,
+        "last_error_message": info.last_error_message,
+        "last_error_date": info.last_error_date.isoformat() if info.last_error_date else None,
+        "ip_address": info.ip_address,
+        "public_url": PUBLIC_URL,
+    })
+
+
 async def telegram_webhook(request: web.Request) -> web.Response:
     """Ack Telegram immediately, then process. Slow handlers must not block the 200."""
     app: Application = request.app["bot_app"]
     data = await request.json()
     update = Update.de_json(data, app.bot)
     if update is None:
+        log.warning("Ignoring undecodable update: %s", data)
         return web.Response(text="ok")
 
     uid = update.update_id
@@ -120,11 +135,29 @@ async def telegram_webhook(request: web.Request) -> web.Response:
     if len(_seen_update_ids) > 500:
         _seen_update_ids.clear()
 
+    msg = update.effective_message
+    kind = "none"
+    if msg is not None:
+        if msg.photo:
+            kind = "photo"
+        elif msg.document:
+            kind = f"document:{msg.document.mime_type}"
+        elif msg.text:
+            kind = "text"
+        else:
+            kind = "other"
+    log.info("Telegram update_id=%s kind=%s", uid, kind)
+
     async def _run() -> None:
         try:
             await app.process_update(update)
         except Exception:
             log.exception("process_update failed for update_id=%s", uid)
+            if msg is not None:
+                try:
+                    await msg.reply_text("Bot error while processing. Check Render logs.")
+                except Exception:
+                    log.exception("failed to send error reply for update_id=%s", uid)
 
     asyncio.create_task(_run())
     return web.Response(text="ok")
@@ -138,8 +171,18 @@ async def on_startup(web_app: web.Application) -> None:
         webhook = f"{PUBLIC_URL}/telegram"
         # Keep pending updates — free-tier cold start often wakes on the user's
         # photo, and drop_pending_updates=True makes that look like "nothing happened".
-        await bot_app.bot.set_webhook(url=webhook, drop_pending_updates=False)
-        log.info("Webhook set to %s", webhook)
+        await bot_app.bot.set_webhook(
+            url=webhook,
+            drop_pending_updates=False,
+            allowed_updates=Update.ALL_TYPES,
+        )
+        info = await bot_app.bot.get_webhook_info()
+        log.info(
+            "Webhook set to %s (pending=%s last_error=%s)",
+            info.url,
+            info.pending_update_count,
+            info.last_error_message,
+        )
     else:
         log.info("No PUBLIC_URL/RENDER_EXTERNAL_URL — use local polling mode instead")
 
@@ -155,7 +198,8 @@ async def on_cleanup(web_app: web.Application) -> None:
 def build_bot_app() -> Application:
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is required")
-    bot_app = Application.builder().token(TOKEN).build()
+    # updater=None: custom aiohttp webhook via process_update (PTB recommendation).
+    bot_app = Application.builder().token(TOKEN).updater(None).build()
     bot_app.add_handler(CommandHandler("start", start))
     # Photos, image documents (WhatsApp share), and a reply for anything else.
     bot_app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_plan_image))
@@ -168,6 +212,7 @@ def run_webhook_server() -> None:
     web_app["bot_app"] = bot_app
     web_app.router.add_get("/health", health)
     web_app.router.add_get("/", health)
+    web_app.router.add_get("/webhook-info", webhook_info)
     web_app.router.add_post("/telegram", telegram_webhook)
     web_app.on_startup.append(on_startup)
     web_app.on_cleanup.append(on_cleanup)
