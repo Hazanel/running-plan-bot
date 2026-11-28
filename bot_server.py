@@ -23,8 +23,14 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from suunto_uploader import RUNNER_NAME, parse_handwritten_plan, upload_to_intervals
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    force=True,
+)
 log = logging.getLogger("running-plan-bot")
+# Also surface parse/upload prints from suunto_uploader in the same stream.
+logging.getLogger("aiohttp.access").setLevel(logging.INFO)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
