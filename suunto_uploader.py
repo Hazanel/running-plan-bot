@@ -61,10 +61,18 @@ def image_to_base64(image_path: str) -> str:
 
 
 def clean_distances(text: str) -> str:
-    def repl(match):
+    def repl_km(match):
         num = float(match.group(1))
         return f"{num:g}km"
-    return re.sub(r'(\d+(?:\.\d+)?)\s*km\b', repl, text, flags=re.IGNORECASE)
+    text = re.sub(r'(\d+(?:\.\d+)?)\s*km\b', repl_km, text, flags=re.IGNORECASE)
+    # Collapse pace ranges like 5:20-5:40/km to the first (written) pace.
+    text = re.sub(
+        r'(\d{1,2}:\d{2})\s*[-–]\s*\d{1,2}:\d{2}(/km(?:\s*pace)?)',
+        r'\1\2',
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
 
 
 def parse_handwritten_plan(image_path: str) -> list[dict]:
@@ -90,7 +98,10 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
     6. Ignore circled total mileage numbers on the side.
     7. Name by content: a single easy/long distance (e.g. 12km @ 5:45) is "Easy Run" /
        "Long Run", NEVER "Intervals". Reserve "Intervals" for repeated hard/recovery sets.
-    8. Every description line MUST start with `- ` then distance in `km` and pace/zone.
+    8. Race days (מרוץ / half marathon / marathon): ONE step only, e.g. `- 21.1km Race Pace`.
+       NEVER invent km-by-km or negative-split progressions unless the sheet writes them out.
+    9. Every description line MUST start with `- ` then distance in `km` and pace/zone.
+       - Use `1km` never `1.000km`. Use one fixed pace (`5:30/km pace`), never a range (`5:20-5:40`).
        - Pace: `- 3km 5:30/km pace`
        - Easy: `- 8km Z2`
 
