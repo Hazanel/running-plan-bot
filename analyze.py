@@ -271,27 +271,65 @@ def build_charts(
         charts.append(("Pace & heart rate vs distance", buf.getvalue()))
 
     if workout_type == "intervals" and plan_steps and actuals:
-        labels = [str(i) for i in range(1, len(plan_steps) + 1)]
-        target = [
-            (p.target_pace_s / 60.0) if p.target_pace_s else 0.0 for p in plan_steps
-        ]
-        actual = [(a.pace_s / 60.0) if a.pace_s else 0.0 for a in actuals]
-        fig, ax = plt.subplots(figsize=(10, 4.2), dpi=140)
-        x = list(range(len(labels)))
-        width = 0.38
-        ax.bar([i - width / 2 for i in x], target, width, label="Target", color="#9ecae1")
-        ax.bar([i + width / 2 for i in x], actual[: len(x)], width, label="Actual", color="#2171b5")
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels)
-        ax.set_ylabel("Pace (min/km)")
-        ax.invert_yaxis()
-        ax.set_title("Intervals — target vs actual pace")
-        ax.legend()
-        fig.tight_layout()
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png")
-        plt.close(fig)
-        charts.append(("Target vs actual pace by step", buf.getvalue()))
+        # Delta chart (seconds vs target): left/negative = faster, right/positive = slower.
+        # No inverted axis — much clearer than absolute pace bars.
+        rows: list[tuple[str, int, bool]] = []
+        for i, (p, a) in enumerate(zip(plan_steps, actuals), start=1):
+            if not (p.target_pace_s and a.pace_s):
+                continue
+            delta = a.pace_s - p.target_pace_s
+            is_stop = delta >= 90 or a.pace_s >= 480
+            label = (
+                f"#{i} {p.distance_m/1000:g}km  "
+                f"{pace_str(p.target_pace_s)}→{pace_str(a.pace_s)}"
+            )
+            rows.append((label, 0 if is_stop else delta, is_stop))
+
+        if rows:
+            fig, ax = plt.subplots(figsize=(10, max(3.5, 0.45 * len(rows) + 1.5)), dpi=140)
+            y = list(range(len(rows)))
+            deltas = [d for _, d, _ in rows]
+            colors = []
+            for _, d, stopped in rows:
+                if stopped:
+                    colors.append("#bbbbbb")
+                elif d <= -3:
+                    colors.append("#2ca02c")  # faster
+                elif d >= 3:
+                    colors.append("#d62728")  # slower
+                else:
+                    colors.append("#7f7f7f")  # on target
+            ax.barh(y, deltas, color=colors, height=0.65)
+            ax.axvline(0, color="#333333", linewidth=1.0)
+            ax.set_yticks(y)
+            ax.set_yticklabels([lab for lab, _, _ in rows], fontsize=9)
+            ax.invert_yaxis()  # step 1 at top
+            ax.set_xlabel("Seconds vs target (← faster | slower →)")
+            ax.set_title("Intervals — pace vs plan")
+            for yi, (_, d, stopped) in enumerate(rows):
+                if stopped:
+                    txt = "stop/pause"
+                else:
+                    txt = f"{d:+d}s"
+                # Place label at bar end.
+                x_pos = d + (2 if d >= 0 else -2)
+                ha = "left" if d >= 0 else "right"
+                if stopped:
+                    x_pos, ha = 2, "left"
+                ax.text(x_pos, yi, txt, va="center", ha=ha, fontsize=8)
+            # Keep stop rows visible without blowing the scale.
+            finite = [d for d in deltas if abs(d) < 90]
+            if finite:
+                lim = max(20, max(abs(v) for v in finite) + 8)
+                ax.set_xlim(-lim, lim)
+            ax.grid(axis="x", linestyle=":", alpha=0.5)
+            fig.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png")
+            plt.close(fig)
+            charts.append(
+                ("Pace vs plan (green=faster, red=slower, grey=stop)", buf.getvalue())
+            )
 
     return charts
 
