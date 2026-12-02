@@ -57,18 +57,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Send me a photo of the handwritten plan for {RUNNER_NAME}.\n"
         "I'll parse it and upload to Intervals.icu (Suunto).\n\n"
         "Commands:\n"
-        "• /analyze — last Monday's run (or /analyze YYYY-MM-DD / /analyze today)\n"
+        "• /analyze — most recent run (or /analyze YYYY-MM-DD / today / yesterday / monday)\n"
         "From WhatsApp: open image → Share → Telegram → this bot."
     )
 
 
-def _parse_analyze_day(args: list[str]) -> date:
-    if not args or args[0].lower() in ("monday", "mon"):
+def _parse_analyze_day(args: list[str]) -> date | None:
+    """None means 'most recent run' (not tied to a weekday)."""
+    if not args:
+        return None
+    key = args[0].lower()
+    if key in ("recent", "last"):
+        return None
+    if key in ("monday", "mon"):
         today = date.today()
         return today - timedelta(days=(today.weekday() - 0) % 7)
-    if args[0].lower() == "today":
+    if key == "today":
         return date.today()
-    if args[0].lower() == "yesterday":
+    if key == "yesterday":
         return date.today() - timedelta(days=1)
     return date.fromisoformat(args[0])
 
@@ -80,10 +86,11 @@ async def analyze_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         day = _parse_analyze_day(list(context.args or []))
     except ValueError:
-        await msg.reply_text("Usage: /analyze [YYYY-MM-DD|today|yesterday|monday]")
+        await msg.reply_text("Usage: /analyze [YYYY-MM-DD|today|yesterday|monday|recent]")
         return
 
-    await msg.reply_text(f"Analyzing {day.isoformat()} from Intervals.icu…")
+    label = day.isoformat() if day else "most recent run"
+    await msg.reply_text(f"Analyzing {label} from Intervals.icu…")
     try:
         report = await asyncio.to_thread(analyze_day, day)
     except Exception as e:

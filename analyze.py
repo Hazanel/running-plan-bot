@@ -111,6 +111,30 @@ def find_activity_for_day(day: date) -> dict | None:
     return runs[0]
 
 
+def find_most_recent_run(lookback_days: int = 21) -> tuple[date, dict] | None:
+    """Newest Run activity in the lookback window."""
+    newest = date.today()
+    oldest = newest - timedelta(days=lookback_days)
+    acts = _get(
+        f"/athlete/{su.INTERVALS_ATHLETE_ID}/activities",
+        oldest=oldest.isoformat(),
+        newest=newest.isoformat(),
+    )
+    runs = [a for a in acts if (a.get("type") or "").lower() == "run"]
+    if not runs:
+        return None
+
+    def sort_key(a: dict) -> str:
+        return a.get("start_date_local") or a.get("start_date") or ""
+
+    runs.sort(key=sort_key, reverse=True)
+    act = runs[0]
+    start = (act.get("start_date_local") or "")[:10]
+    if not start:
+        return None
+    return date.fromisoformat(start), act
+
+
 def find_plan_for_day(day: date) -> dict | None:
     day_s = day.isoformat()
     events = _get(
@@ -360,14 +384,16 @@ def insights(
 
 
 def analyze_day(day: date | None = None) -> dict[str, Any]:
-    """Full analysis package for a calendar day (default: most recent Monday)."""
+    """Full analysis package for a calendar day (default: most recent run)."""
     if day is None:
-        today = date.today()
-        day = today - timedelta(days=(today.weekday() - 0) % 7)
-
-    activity = find_activity_for_day(day)
-    if not activity:
-        raise RuntimeError(f"No run found on {day.isoformat()}")
+        found = find_most_recent_run()
+        if not found:
+            raise RuntimeError("No recent run found on Intervals.icu")
+        day, activity = found
+    else:
+        activity = find_activity_for_day(day)
+        if not activity:
+            raise RuntimeError(f"No run found on {day.isoformat()}")
 
     plan = find_plan_for_day(day)
     plan_name = (plan or {}).get("name") or activity.get("name") or "Run"
@@ -428,7 +454,10 @@ if __name__ == "__main__":
             su.INTERVALS_ATHLETE_ID = mod.INTERVALS_ATHLETE_ID
             su.RUNNER_NAME = getattr(mod, "RUNNER_NAME", su.RUNNER_NAME)
 
-    day = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date(2026, 11, 30)
+    if len(sys.argv) > 1:
+        day = date.fromisoformat(sys.argv[1])
+    else:
+        day = None  # most recent run
     report = analyze_day(day)
     print(report["text"])
     out_dir = Path("/tmp/running-analyze")
