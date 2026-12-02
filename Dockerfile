@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY suunto_uploader.py bot_server.py ./
+COPY suunto_uploader.py bot_server.py analyze.py ./
 
 ENV PORT=8080
 # Without this, print()/logs stay buffered and Render shows an empty log stream.

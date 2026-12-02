@@ -12,15 +12,19 @@ python-telegram-bot handlers) so a gallery photo always gets a reply.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import tempfile
 from pathlib import Path
 
 from aiohttp import web
-from telegram import Update
+from datetime import date, timedelta
+
+from telegram import InputFile, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from analyze import analyze_day
 from suunto_uploader import RUNNER_NAME, parse_handwritten_plan, upload_to_intervals
 
 logging.basicConfig(
@@ -52,8 +56,52 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Send me a photo of the handwritten plan for {RUNNER_NAME}.\n"
         "I'll parse it and upload to Intervals.icu (Suunto).\n\n"
+        "Commands:\n"
+        "• /analyze — last Monday's run (or /analyze YYYY-MM-DD / /analyze today)\n"
         "From WhatsApp: open image → Share → Telegram → this bot."
     )
+
+
+def _parse_analyze_day(args: list[str]) -> date:
+    if not args or args[0].lower() in ("monday", "mon"):
+        today = date.today()
+        return today - timedelta(days=(today.weekday() - 0) % 7)
+    if args[0].lower() == "today":
+        return date.today()
+    if args[0].lower() == "yesterday":
+        return date.today() - timedelta(days=1)
+    return date.fromisoformat(args[0])
+
+
+async def analyze_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg:
+        return
+    try:
+        day = _parse_analyze_day(list(context.args or []))
+    except ValueError:
+        await msg.reply_text("Usage: /analyze [YYYY-MM-DD|today|yesterday|monday]")
+        return
+
+    await msg.reply_text(f"Analyzing {day.isoformat()} from Intervals.icu…")
+    try:
+        report = await asyncio.to_thread(analyze_day, day)
+    except Exception as e:
+        log.exception("analyze failed")
+        await msg.reply_text(f"Analyze failed: {e}")
+        return
+
+    text = report["text"]
+    # Telegram caption/text limit is 4096.
+    if len(text) > 4000:
+        text = text[:3990] + "\n…"
+    await msg.reply_text(text)
+
+    for caption, png in report["charts"]:
+        await msg.reply_photo(
+            photo=InputFile(io.BytesIO(png), filename="chart.png"),
+            caption=caption[:1000],
+        )
 
 
 def _image_file_id(msg) -> str | None:
@@ -179,7 +227,8 @@ async def telegram_webhook(request: web.Request) -> web.Response:
             # Handle /start via PTB, everything else directly so gallery photos
             # cannot get lost if handler dispatch fails.
             text = (msg.text or "").strip() if msg else ""
-            if text.startswith("/start"):
+            # Commands go through PTB handlers (/start, /analyze, …).
+            if text.startswith("/"):
                 await app.process_update(update)
                 return
             if msg is None:
@@ -235,6 +284,7 @@ def build_bot_app() -> Application:
     # updater=None: custom aiohttp webhook via process_update (PTB recommendation).
     bot_app = Application.builder().token(TOKEN).updater(None).build()
     bot_app.add_handler(CommandHandler("start", start))
+    bot_app.add_handler(CommandHandler("analyze", analyze_cmd))
     # Polling mode still uses handlers.
     bot_app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_plan_image))
     return bot_app

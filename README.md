@@ -10,6 +10,15 @@ WhatsApp plan photo → Telegram → Gemini parse → Intervals.icu / Suunto.
 
 1. WhatsApp → open plan image → **Share → Telegram → this bot**  
 2. Bot replies with parsed workouts and uploads them  
+3. After a run syncs to Intervals: `/analyze` (or `/analyze 2026-11-30`) for English insights + charts
+
+## Local analysis (no Telegram)
+
+```bash
+export INTERVALS_API_KEY=...
+export INTERVALS_ATHLETE_ID=...
+python3 analyze.py 2026-11-30
+```  
 
 ## Deploy
 
