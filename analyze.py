@@ -225,6 +225,59 @@ def weather_blurb(activity: dict, streams: dict[str, list]) -> str:
     )
 
 
+def _smooth(values: list[float | None], window: int = 25) -> list[float | None]:
+    """Centered rolling mean; keeps None gaps (pauses) so the line breaks."""
+    n = len(values)
+    out: list[float | None] = [None] * n
+    half = max(1, window // 2)
+    for i in range(n):
+        if values[i] is None:
+            continue
+        chunk = [
+            values[j]
+            for j in range(max(0, i - half), min(n, i + half + 1))
+            if values[j] is not None
+        ]
+        if chunk:
+            out[i] = sum(chunk) / len(chunk)
+    return out
+
+
+def _pace_series_km(
+    dist: list, vel: list, max_pace_min: float = 7.5
+) -> tuple[list[float], list[float | None]]:
+    """Distance (km) and pace (min/km). Pauses / GPS junk → None (line gap)."""
+    xs: list[float] = []
+    pace: list[float | None] = []
+    for i, d in enumerate(dist):
+        if d is None:
+            continue
+        xs.append(d / 1000.0)
+        p = None
+        if i < len(vel) and vel[i] and vel[i] > 0.4:
+            mins = speed_to_pace_s(vel[i]) / 60.0
+            if mins <= max_pace_min:
+                p = mins
+        pace.append(p)
+    return xs, _smooth(pace, window=21)
+
+
+def _fmt_pace_axis(minutes: float, _pos=None) -> str:
+    total = int(round(minutes * 60))
+    m, s = divmod(total, 60)
+    return f"{m}:{s:02d}"
+
+
+def _step_spans(plan_steps: list[PlanStep]) -> list[tuple[float, float, PlanStep]]:
+    spans = []
+    cursor = 0.0
+    for step in plan_steps:
+        end = cursor + step.distance_m / 1000.0
+        spans.append((cursor, end, step))
+        cursor = end
+    return spans
+
+
 def build_charts(
     activity: dict,
     streams: dict[str, list],
@@ -232,104 +285,162 @@ def build_charts(
     actuals: list[ActualStep],
     workout_type: str,
 ) -> list[tuple[str, bytes]]:
+    """Strava/Garmin-style charts: smoothed pace (faster=up), target bands, HR panel."""
     charts: list[tuple[str, bytes]] = []
     vel = streams.get("velocity_smooth") or []
-    hr = streams.get("heartrate") or []
+    hr_raw = streams.get("heartrate") or []
     dist = streams.get("distance") or []
+    spans = _step_spans(plan_steps)
 
-    if dist and (vel or hr):
-        xs, pace_y, hr_y = [], [], []
+    if dist and vel:
+        xs, pace = _pace_series_km(dist, vel)
+        hr_y: list[float | None] = []
         for i, d in enumerate(dist):
             if d is None:
                 continue
-            xs.append(d / 1000.0)
-            if i < len(vel) and vel[i]:
-                pace_y.append(speed_to_pace_s(vel[i]) / 60.0)
-            else:
-                pace_y.append(None)
-            hr_y.append(hr[i] if i < len(hr) else None)
+            hr_y.append(hr_raw[i] if i < len(hr_raw) and hr_raw[i] else None)
 
-        fig, ax1 = plt.subplots(figsize=(10, 4.2), dpi=140)
-        ax1.set_title(f"{activity.get('name') or 'Run'} — pace & HR")
-        ax1.set_xlabel("Distance (km)")
-        ax1.set_ylabel("Pace (min/km)", color="#1f77b4")
-        ax1.plot(xs, pace_y, color="#1f77b4", linewidth=1.0, label="Pace")
-        ax1.invert_yaxis()
-        ax1.tick_params(axis="y", labelcolor="#1f77b4")
-        ax2 = ax1.twinx()
-        ax2.set_ylabel("HR (bpm)", color="#d62728")
-        ax2.plot(xs, hr_y, color="#d62728", linewidth=0.9, alpha=0.85, label="HR")
-        ax2.tick_params(axis="y", labelcolor="#d62728")
-        cursor = 0.0
-        for step in plan_steps:
-            cursor += step.distance_m / 1000.0
-            ax1.axvline(cursor, color="#aaaaaa", linewidth=0.6, linestyle="--")
-        fig.tight_layout()
+        fig, (ax_p, ax_h) = plt.subplots(
+            2,
+            1,
+            figsize=(11, 6.2),
+            dpi=150,
+            sharex=True,
+            gridspec_kw={"height_ratios": [2.2, 1], "hspace": 0.08},
+        )
+        fig.patch.set_facecolor("#ffffff")
+        title = activity.get("name") or "Run"
+        fig.suptitle(f"{title} — pace & heart rate", fontsize=13, fontweight="600", y=0.98)
+
+        # Shade planned HARD work vs easy/recovery (hard ≈ faster than 4:05/km).
+        for x0, x1, step in spans:
+            hard = step.target_pace_s is not None and step.target_pace_s <= 245
+            color = "#ffe8cc" if hard else "#eef6ff"
+            ax_p.axvspan(x0, x1, color=color, alpha=0.9, linewidth=0)
+            ax_h.axvspan(x0, x1, color=color, alpha=0.9, linewidth=0)
+            if hard and step.target_pace_s:
+                tgt = step.target_pace_s / 60.0
+                band = 10 / 60.0  # ±10s target band
+                ax_p.fill_between(
+                    [x0, x1],
+                    [tgt - band, tgt - band],
+                    [tgt + band, tgt + band],
+                    color="#ff7f0e",
+                    alpha=0.22,
+                    linewidth=0,
+                )
+                ax_p.hlines(
+                    tgt,
+                    x0,
+                    x1,
+                    colors="#ff7f0e",
+                    linestyles="--",
+                    linewidth=1.2,
+                    alpha=0.9,
+                )
+
+        ax_p.plot(xs, pace, color="#1a5276", linewidth=1.8, solid_capstyle="round")
+        # Faster = up (Strava intensity convention).
+        ax_p.invert_yaxis()
+        valid_pace = [p for p in pace if p is not None]
+        if valid_pace:
+            lo = max(2.8, min(valid_pace) - 0.15)
+            hi = min(7.2, max(valid_pace) + 0.25)
+            ax_p.set_ylim(hi, lo)
+        ax_p.yaxis.set_major_formatter(plt.FuncFormatter(_fmt_pace_axis))
+        ax_p.set_ylabel("Pace", fontsize=10)
+        ax_p.grid(True, axis="y", linestyle=":", alpha=0.45)
+        ax_p.grid(True, axis="x", linestyle=":", alpha=0.25)
+        ax_p.tick_params(labelbottom=False)
+        for spine in ("top", "right"):
+            ax_p.spines[spine].set_visible(False)
+
+        # Drop bogus HR spikes at start/pauses.
+        hr_clean = [h if (h is not None and h >= 70) else None for h in hr_y]
+        ax_h.plot(xs, hr_clean, color="#c0392b", linewidth=1.4, solid_capstyle="round")
+        hrs = [h for h in hr_clean if h is not None]
+        if hrs:
+            ax_h.set_ylim(max(60, min(hrs) - 8), min(200, max(hrs) + 8))
+        ax_h.set_ylabel("HR", fontsize=10)
+        ax_h.set_xlabel("Distance (km)", fontsize=10)
+        ax_h.grid(True, axis="y", linestyle=":", alpha=0.45)
+        ax_h.grid(True, axis="x", linestyle=":", alpha=0.25)
+        for spine in ("top", "right"):
+            ax_h.spines[spine].set_visible(False)
+
+        from matplotlib.patches import Patch
+
+        legend_bits = [
+            Patch(facecolor="#ffe8cc", edgecolor="none", label="Hard work"),
+            Patch(facecolor="#eef6ff", edgecolor="none", label="Easy / recovery"),
+            Patch(facecolor="#ff7f0e", alpha=0.35, edgecolor="none", label="Target ±10s"),
+        ]
+        ax_p.legend(handles=legend_bits, loc="upper right", frameon=False, fontsize=8)
+
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
         buf = io.BytesIO()
-        fig.savefig(buf, format="png")
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
         plt.close(fig)
-        charts.append(("Pace & heart rate vs distance", buf.getvalue()))
+        charts.append(("Pace (faster↑) with plan bands + HR", buf.getvalue()))
 
+    # Hard-rep scorecard only (exclude warmup/recovery/cooldown).
     if workout_type == "intervals" and plan_steps and actuals:
-        # Delta chart (seconds vs target): left/negative = faster, right/positive = slower.
-        # No inverted axis — much clearer than absolute pace bars.
-        rows: list[tuple[str, int, bool]] = []
+        reps: list[tuple[str, float, float, int]] = []
         for i, (p, a) in enumerate(zip(plan_steps, actuals), start=1):
             if not (p.target_pace_s and a.pace_s):
                 continue
-            delta = a.pace_s - p.target_pace_s
-            is_stop = delta >= 90 or a.pace_s >= 480
-            label = (
-                f"#{i} {p.distance_m/1000:g}km  "
-                f"{pace_str(p.target_pace_s)}→{pace_str(a.pace_s)}"
+            if a.pace_s >= 480 or (a.pace_s - p.target_pace_s) >= 90:
+                continue
+            if p.target_pace_s > 245:
+                continue
+            reps.append(
+                (
+                    f"#{i}  {p.distance_m/1000:g} km",
+                    p.target_pace_s / 60.0,
+                    a.pace_s / 60.0,
+                    a.pace_s - p.target_pace_s,
+                )
             )
-            rows.append((label, 0 if is_stop else delta, is_stop))
 
-        if rows:
-            fig, ax = plt.subplots(figsize=(10, max(3.5, 0.45 * len(rows) + 1.5)), dpi=140)
-            y = list(range(len(rows)))
-            deltas = [d for _, d, _ in rows]
-            colors = []
-            for _, d, stopped in rows:
-                if stopped:
-                    colors.append("#bbbbbb")
-                elif d <= -3:
-                    colors.append("#2ca02c")  # faster
-                elif d >= 3:
-                    colors.append("#d62728")  # slower
-                else:
-                    colors.append("#7f7f7f")  # on target
-            ax.barh(y, deltas, color=colors, height=0.65)
-            ax.axvline(0, color="#333333", linewidth=1.0)
+        if reps:
+            fig, ax = plt.subplots(
+                figsize=(10, max(3.0, 0.7 * len(reps) + 1.6)), dpi=150
+            )
+            fig.patch.set_facecolor("#ffffff")
+            y = list(range(len(reps)))
+            for yi, (_lab, tgt, act, delta) in enumerate(reps):
+                color = "#27ae60" if delta <= 0 else "#e74c3c"
+                ax.hlines(yi, min(tgt, act), max(tgt, act), colors="#bdc3c7", linewidth=2.5)
+                ax.plot(tgt, yi, "o", markersize=10, color="#7f8c8d", zorder=3, label=None)
+                ax.plot(act, yi, "o", markersize=11, color=color, zorder=4)
+                ax.text(
+                    act,
+                    yi - 0.28,
+                    f"{pace_str(int(round(act * 60)))} ({delta:+d}s)",
+                    ha="center",
+                    va="top",
+                    fontsize=8,
+                    color=color,
+                )
             ax.set_yticks(y)
-            ax.set_yticklabels([lab for lab, _, _ in rows], fontsize=9)
-            ax.invert_yaxis()  # step 1 at top
-            ax.set_xlabel("Seconds vs target (← faster | slower →)")
-            ax.set_title("Intervals — pace vs plan")
-            for yi, (_, d, stopped) in enumerate(rows):
-                if stopped:
-                    txt = "stop/pause"
-                else:
-                    txt = f"{d:+d}s"
-                # Place label at bar end.
-                x_pos = d + (2 if d >= 0 else -2)
-                ha = "left" if d >= 0 else "right"
-                if stopped:
-                    x_pos, ha = 2, "left"
-                ax.text(x_pos, yi, txt, va="center", ha=ha, fontsize=8)
-            # Keep stop rows visible without blowing the scale.
-            finite = [d for d in deltas if abs(d) < 90]
-            if finite:
-                lim = max(20, max(abs(v) for v in finite) + 8)
-                ax.set_xlim(-lim, lim)
-            ax.grid(axis="x", linestyle=":", alpha=0.5)
+            ax.set_yticklabels([r[0] for r in reps], fontsize=10)
+            ax.invert_yaxis()
+            # Natural pace axis: smaller min/km (faster) on the left.
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(_fmt_pace_axis))
+            ax.set_xlabel("Pace (min/km) — faster is left", fontsize=10)
+            ax.set_title("Hard reps — target ○ vs actual ●", fontsize=12, fontweight="600")
+            ax.grid(True, axis="x", linestyle=":", alpha=0.5)
+            for spine in ("top", "right", "left"):
+                ax.spines[spine].set_visible(False)
+            ax.plot([], [], "o", color="#7f8c8d", label="Target")
+            ax.plot([], [], "o", color="#27ae60", label="Faster / on")
+            ax.plot([], [], "o", color="#e74c3c", label="Slower")
+            ax.legend(loc="lower right", frameon=False, fontsize=8)
             fig.tight_layout()
             buf = io.BytesIO()
-            fig.savefig(buf, format="png")
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             plt.close(fig)
-            charts.append(
-                ("Pace vs plan (green=faster, red=slower, grey=stop)", buf.getvalue())
-            )
+            charts.append(("Hard reps: target vs actual", buf.getvalue()))
 
     return charts
 
