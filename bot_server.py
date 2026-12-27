@@ -159,7 +159,14 @@ async def process_plan_message(msg, bot) -> None:
 
         preview = [f"Parsed {len(workouts)} workout(s):"]
         for w in workouts:
-            preview.append(f"• {w.get('date')} — {w.get('name')}")
+            line = f"• {w.get('date')} — {w.get('name')}"
+            reps = w.get("hard_reps")
+            if reps:
+                line += f" ({reps} hard"
+                if w.get("elad_override"):
+                    line += ", Elad override"
+                line += ")"
+            preview.append(line)
         await msg.reply_text("\n".join(preview))
         await msg.reply_text("Uploading to Intervals.icu…")
 

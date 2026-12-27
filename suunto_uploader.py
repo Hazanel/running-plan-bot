@@ -53,10 +53,11 @@ def _require_secrets() -> None:
 
 
 def image_to_base64(image_path: str) -> str:
+    # Keep more detail so side notes (אלעד / Nx) are readable on dense sheets.
     img = Image.open(image_path).convert("RGB")
-    img.thumbnail((1280, 1280))
+    img.thumbnail((2048, 2048))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
+    img.save(buf, format="JPEG", quality=90)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
@@ -80,37 +81,52 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
     b64_image = image_to_base64(image_path)
 
     prompt = f"""
-    You are an expert running coach parsing a handwritten weekly running plan written in Hebrew for the runner: "{RUNNER_NAME}".
-    The year is {YEAR}.
-    Output all workout names and descriptions strictly in English. This plan is strictly outdoor road/track running (Run only).
+    You are an expert running coach parsing a handwritten weekly running plan written in Hebrew.
+    Target runner: "{RUNNER_NAME}" (also match Hebrew אלעד / Elad). Year {YEAR}.
+    Output workout names and descriptions in English only. Outdoor Run only.
 
-    Carefully read the entire attached sheet (including brackets, side notes, and arrows) and convert the workouts into the exact Intervals.icu structured workout format.
+    STEP A — find the runner first (do this before expanding any day):
+    - Scan the WHOLE sheet for "{RUNNER_NAME}", "Elad", "אלעד", arrows, brackets, or side notes
+      next to a name (e.g. "אלעד שונה", "רק אלעד", name + different distance/reps/pace).
+    - If a day has a name-specific override, that override FULLY replaces the group workout
+      for that day (reps, distance, pace, recovery). Do NOT mix group + personal lines.
+    - If a day has NO name note, use the shared group workout for everyone.
+    - Friday/long runs are often shared even when Mon/Wed have personal rubrics — follow the sheet.
 
-    Critical parsing rules:
-    1. Runner filtering for "{RUNNER_NAME}": If there are split instructions or specific notes for names, extract ONLY the version applicable to "{RUNNER_NAME}".
-    2. Brackets and repeated blocks: Only the lines enclosed inside the bracket are repeated! Steps before/after the bracket happen ONLY ONCE.
-    3. EXPAND ALL REPEATED SETS EXPLICITLY: NEVER write standalone loop headers like `- 2x`. Write out every set step-by-step.
-    4. Strides (מתגברות): expand as alternating `0.1km` fast and `0.1km Z1` recovery lines.
-    5. Progressive side notes (critical): Hebrew like "כל סט הגברת קצב 5 שנ'" / "5 שנ'" means
-       EACH successive hard interval is 5 seconds/km FASTER. Expand ALL sets with exact paces.
-       Example: 5x 1.5km starting 3:55 with +5s each → 3:55, 3:50, 3:45, 3:40, 3:35 (five lines,
-       not four). Recovery jogs between sets keep the written recovery pace (e.g. 0.5km 4:20).
-    6. Ignore circled total mileage numbers on the side.
-    7. Name by content: a single easy/long distance (e.g. 12km @ 5:45) is "Easy Run" /
-       "Long Run", NEVER "Intervals". Reserve "Intervals" for repeated hard/recovery sets.
-    8. Race days (מרוץ / half marathon / marathon): ONE step only, e.g. `- 21.1km Race Pace`.
-       NEVER invent km-by-km or negative-split progressions unless the sheet writes them out.
-    9. Every description line MUST start with `- ` then distance in `km` and pace/zone.
-       - Use `1km` never `1.000km`. Use one fixed pace (`5:30/km pace`), never a range (`5:20-5:40`).
-       - Pace: `- 3km 5:30/km pace`
-       - Easy: `- 8km Z2`
+    STEP B — count repetitions exactly:
+    - Hebrew/Latin markers like 4x, 6×, 4X, "4 פעמים", a big "4" / "6" beside a bracket,
+      or N hard lines drawn inside a bracket mean EXACTLY N hard intervals.
+    - Typical week pattern (verify on the sheet, do not invent): Mon often 4 hard sets,
+      Wed often 6 hard sets. If the sheet says otherwise for אלעד, trust the sheet.
+    - NEVER under-count. Writing 2 sets when the sheet says 4 or 6 is a critical failure.
+    - Expand EVERY set as its own lines. NEVER leave `- 4x` / `- 6x` as a header.
 
-    Return ONLY valid JSON matching this exact structure (no markdown backticks):
+    STEP C — brackets / progressions:
+    - Only lines INSIDE the bracket/repeat mark are repeated. Warmup/cooldown outside = once.
+    - Progressive notes ("כל סט הגברת קצב 5 שנ'" / "5 שנ'"): each successive HARD interval is
+      5 sec/km faster. Example 5x 1.5km from 3:55 → 3:55, 3:50, 3:45, 3:40, 3:35 (five hard
+      lines, not four). Recoveries keep the written recovery pace (e.g. 0.5km 4:20).
+    - Strides (מתגברות): alternate 0.1km fast and 0.1km Z1.
+    - Ignore circled total-km numbers on the margin.
+    - Race day (מרוץ): one step only, e.g. `- 21.1km Race Pace`.
+
+    STEP D — naming and line format:
+    - Single easy/long distance → "Easy Run" / "Long Run", never "Intervals".
+    - Repeated hard/recovery → "Intervals".
+    - Every description line: `- {{distance}}km {{pace_or_zone}}`
+      e.g. `- 2km 3:40/km pace`, `- 8km Z2`. No pace ranges. No `1.000km`.
+
+    Also set hard_reps = number of HARD interval lines you expanded (exclude warmup,
+    recovery jogs, cooldown, strides). This must equal the Nx on the sheet for that day.
+
+    Return ONLY valid JSON (no markdown):
     {{
       "workouts": [
         {{
           "date": "YYYY-MM-DD",
           "name": "Workout title in English",
+          "hard_reps": 0,
+          "elad_override": false,
           "description": "- step 1\\n- step 2"
         }}
       ]
@@ -200,8 +216,37 @@ def parse_handwritten_plan(image_path: str) -> list[dict]:
         raise ValueError(f"'workouts' must be a list, got {type(workouts).__name__}")
 
     for w in workouts:
-        if isinstance(w, dict):
-            w["description"] = clean_distances(w.get("description", ""))
+        if not isinstance(w, dict):
+            continue
+        w["description"] = clean_distances(w.get("description", ""))
+        claimed = w.get("hard_reps")
+        if claimed is None:
+            continue
+        # Count hard lines: distance + MM:SS pace, excluding easy Z-lines and
+        # typical recovery jogs (0.5km / 0.1km) so under-expansion is visible.
+        hard = 0
+        for ln in (w.get("description") or "").splitlines():
+            s = ln.strip()
+            if not s.startswith("-"):
+                continue
+            if re.search(r"\bZ\d\b", s, re.I):
+                continue
+            if re.match(r"-?\s*0\.[15]km\b", s, re.I):
+                continue
+            if re.search(r"\d{1,2}:\d{2}", s):
+                hard += 1
+        if int(claimed) != hard:
+            print(
+                f"[WARN] {w.get('date')} hard_reps claimed={claimed} "
+                f"expanded={hard} override={w.get('elad_override')}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[OK] {w.get('date')} hard_reps={hard} "
+                f"override={w.get('elad_override')}",
+                flush=True,
+            )
     print(f"Parsed {len(workouts)} workout(s).")
     return workouts
 
