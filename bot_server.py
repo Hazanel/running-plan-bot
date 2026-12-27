@@ -53,7 +53,10 @@ _seen_update_ids: set[int] = set()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
+    msg = update.effective_message
+    if not msg:
+        return
+    await msg.reply_text(
         f"Send me a photo of the handwritten plan for {RUNNER_NAME}.\n"
         "I'll parse it and upload to Intervals.icu (Suunto).\n\n"
         "Commands:\n"
@@ -199,6 +202,31 @@ async def webhook_info(request: web.Request) -> web.Response:
     })
 
 
+async def resync_webhook(request: web.Request) -> web.Response:
+    """Re-register the webhook while warm so Telegram retries a 502 backlog."""
+    app: Application = request.app["bot_app"]
+    if not PUBLIC_URL:
+        return web.json_response({"ok": False, "error": "PUBLIC_URL unset"}, status=500)
+    webhook = f"{PUBLIC_URL}/telegram"
+    await app.bot.set_webhook(
+        url=webhook,
+        drop_pending_updates=False,
+        allowed_updates=["message"],
+    )
+    info = await app.bot.get_webhook_info()
+    log.info(
+        "Resynced webhook pending=%s last_error=%s",
+        info.pending_update_count,
+        info.last_error_message,
+    )
+    return web.json_response({
+        "ok": True,
+        "url": info.url,
+        "pending_update_count": info.pending_update_count,
+        "last_error_message": info.last_error_message,
+    })
+
+
 async def telegram_webhook(request: web.Request) -> web.Response:
     """Ack Telegram immediately, then process. Slow handlers must not block the 200."""
     app: Application = request.app["bot_app"]
@@ -237,6 +265,14 @@ async def telegram_webhook(request: web.Request) -> web.Response:
             # Commands go through PTB handlers (/start, /analyze, …).
             if text.startswith("/"):
                 await app.process_update(update)
+                return
+            # Telegram only entity-tags "/…"; accept common typos for /start.
+            if msg is not None and text in (r"\start", "start"):
+                await msg.reply_text(
+                    f"Send me a photo of the handwritten plan for {RUNNER_NAME}.\n"
+                    "I'll parse it and upload to Intervals.icu (Suunto).\n\n"
+                    "Tip: use /start (forward slash)."
+                )
                 return
             if msg is None:
                 return
@@ -304,6 +340,7 @@ def run_webhook_server() -> None:
     web_app.router.add_get("/health", health)
     web_app.router.add_get("/", health)
     web_app.router.add_get("/webhook-info", webhook_info)
+    web_app.router.add_get("/resync", resync_webhook)
     web_app.router.add_post("/telegram", telegram_webhook)
     web_app.on_startup.append(on_startup)
     web_app.on_cleanup.append(on_cleanup)
