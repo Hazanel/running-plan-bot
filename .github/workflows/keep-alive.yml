@@ -1,0 +1,29 @@
+# Ping Render every 10 minutes so the free tier does not sleep.
+# Cold starts make Telegram webhooks return 502 and look like a dead bot.
+name: keep-alive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render
+        run: |
+          set -euo pipefail
+          url="${HEALTH_URL:-https://running-plan-bot.onrender.com/health}"
+          # Free cold start can take ~30–60s. Retry so a single sleep wake succeeds.
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS -o /tmp/health.txt -w "%{http_code}" --max-time 60 "$url" || echo 000)
+            body=$(cat /tmp/health.txt 2>/dev/null || true)
+            echo "attempt=$i http=$code body=$body"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "health check failed after retries"
+          exit 1

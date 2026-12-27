@@ -55,7 +55,8 @@ Save → wait for deploy (~2–3 min).
 
 1. Open your bot in Telegram → `/start`  
 2. WhatsApp plan photo → **Share → Telegram → bot**  
-3. First message after idle may take ~30s (Render cold start)
+3. First message after idle may take ~30s (Render cold start) unless the
+   `keep-alive` GitHub Action is enabled (pings `/health` every 10 min)
 
 ## Local test (no Render)
 
